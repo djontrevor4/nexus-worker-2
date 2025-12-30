@@ -1,0 +1,69 @@
+name: Worker
+
+on:
+  repository_dispatch:
+    types: [scan]
+  workflow_dispatch:
+    inputs:
+      target:
+        required: true
+      callback:
+        required: false
+        default: 'http://176.123.169.38:5000/catch/worker'
+
+jobs:
+  work:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Execute
+        run: |
+          python3 << 'EOF'
+import requests as r, os, json, socket
+
+target = "${{ github.event.inputs.target }}" or "${{ github.event.client_payload.target }}"
+callback = "${{ github.event.inputs.callback }}" or "http://176.123.169.38:5000/catch/worker"
+
+base = f"https://{target}" if not target.startswith("http") else target
+domain = target.replace("https://","").replace("http://","").split("/")[0]
+
+result = {"target": target, "worker": "github", "findings": []}
+
+# Scan
+try:
+    resp = r.get(base, timeout=10, verify=False)
+    result["status"] = resp.status_code
+    h = resp.headers
+    if "X-Frame-Options" not in h: result["findings"].append({"sev":"MEDIUM","v":"Clickjacking"})
+    if "Content-Security-Policy" not in h: result["findings"].append({"sev":"LOW","v":"No CSP"})
+except Exception as e:
+    result["error"] = str(e)
+
+# Paths
+for p in ["/.env","/.git/HEAD","/api","/swagger.json"]:
+    try:
+        resp = r.get(f"{base}{p}", timeout=5, verify=False, allow_redirects=False)
+        if resp.status_code == 200:
+            result["findings"].append({"sev":"HIGH","path":p})
+    except: pass
+
+# Subdomains
+try:
+    resp = r.get(f"https://crt.sh/?q=%.{domain}&output=json", timeout=20)
+    subs = set()
+    for c in resp.json()[:50]:
+        for s in c.get("name_value","").split("\n"):
+            if domain in s: subs.add(s.replace("*.",""))
+    result["subdomains"] = list(subs)[:30]
+except: pass
+
+print(json.dumps(result, indent=2))
+
+# Callback
+try:
+    r.post(callback, json=result, timeout=10)
+except: pass
+EOF
